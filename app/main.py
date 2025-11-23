@@ -4,7 +4,7 @@ Provides Google OAuth login, JWT authentication, API key management,
 and usage statistics. Uses SQLite + SQLAlchemy for persistence.
 """
 
-from fastapi import FastAPI, Depends, HTTPException, status, Request
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Header
 from fastapi.responses import RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
@@ -37,7 +37,7 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],      # Allow all for dev
+    allow_origins=["*"],  # Allow all for dev
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -91,6 +91,31 @@ async def get_current_user(token: str = Depends(oauth2_scheme)):
 
     return user
 
+
+# -----------------------------------------------------------
+#      API KEY AUTHENTICATION (FOR MAKE.COM ONLY)
+# -----------------------------------------------------------
+
+async def validate_api_key(x_api_key: str = Header(None)):
+    """Validate X-API-Key sent by Make.com."""
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="Missing X-API-Key header")
+
+    if x_api_key != settings.API_KEY_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    return True
+
+
+# -----------------------------------------------------------
+#                MAKE.COM TEST ENDPOINT
+# -----------------------------------------------------------
+
+@app.get("/test")
+async def make_test(valid: bool = Depends(validate_api_key)):
+    return {"status": "ok", "message": "API key valid"}
+
+
 # -----------------------------------------------------------
 #                ROOT ENDPOINT
 # -----------------------------------------------------------
@@ -99,9 +124,9 @@ async def get_current_user(token: str = Depends(oauth2_scheme)):
 async def read_root():
     return {"message": "Welcome to the ImageModify API"}
 
+
 # -----------------------------------------------------------
-#                PASSWORD SIGNUP (OPTIONAL)
-#       (You may KEEP or DELETE this if using Google only)
+#                PASSWORD SIGNUP
 # -----------------------------------------------------------
 
 @app.post("/auth/signup", response_model=TokenResponse)
@@ -119,8 +144,9 @@ async def signup(user_data: UserCreate):
     token = create_access_token({"sub": user_data.email})
     return {"access_token": token, "token_type": "bearer"}
 
+
 # -----------------------------------------------------------
-#                PASSWORD LOGIN (OPTIONAL)
+#                PASSWORD LOGIN
 # -----------------------------------------------------------
 
 @app.post("/auth/login", response_model=TokenResponse)
@@ -131,24 +157,17 @@ async def login(login_data: LoginRequest):
 
     token = create_access_token({"sub": login_data.email})
     return {"access_token": token}
-# -----------------------------------------------------------
-#                INTEGRATE AUTOMATION BACKEND
-# -----------------------------------------------------------
 
+
+# -----------------------------------------------------------
+#                AUTOMATION BACKEND (JWT PROTECTED)
+# -----------------------------------------------------------
 
 @app.post("/automation/run")
 async def automation_run(current_user: dict = Depends(get_current_user)):
-    """
-    Trigger the automation backend using the user's API key.
-    """
     api_key = current_user["api_key"]
-
-    # Call automation API
     result = await trigger_automation(api_key)
-
-    # Increment usage in database
     increment_usage(current_user["email"], 1)
-
     return {
         "status": "started",
         "automationResponse": result
@@ -159,13 +178,18 @@ async def automation_run(current_user: dict = Depends(get_current_user)):
 #                GOOGLE OAUTH LOGIN
 # -----------------------------------------------------------
 
+@app.get("/auth/google/login")
+async def google_login_alias():
+    return await google_login()
+
 @app.get("/auth/google")
 async def google_login():
-    """Send user to Google's OAuth screen."""
     base_url = "https://accounts.google.com/o/oauth2/v2/auth"
+    redirect_uri = settings.GOOGLE_REDIRECT_URI
+
     params = {
         "client_id": settings.GOOGLE_CLIENT_ID,
-        "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": "openid email profile",
         "access_type": "offline",
@@ -178,11 +202,11 @@ async def google_login():
 
 @app.get("/auth/google/callback")
 async def google_callback(code: Optional[str] = None):
-    """Handle Google's OAuth redirect."""
     if not code:
         raise HTTPException(status_code=400, detail="Missing Google code")
 
-    # Exchange auth code for Google token
+    redirect_uri = settings.GOOGLE_REDIRECT_URI
+
     token_response = requests.post(
         "https://oauth2.googleapis.com/token",
         data={
@@ -190,27 +214,29 @@ async def google_callback(code: Optional[str] = None):
             "client_secret": settings.GOOGLE_CLIENT_SECRET,
             "code": code,
             "grant_type": "authorization_code",
-            "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+            "redirect_uri": redirect_uri,
         },
     ).json()
 
     id_token = token_response.get("id_token")
     if not id_token:
+        print("Google token exchange failed:", token_response)
         raise HTTPException(status_code=400, detail="Google token exchange failed")
 
-    # Decode Google JWT
-    google_user = jwt.decode(id_token, options={"verify_signature": False})
-    email = google_user["email"]
+    google_user = jwt.get_unverified_claims(id_token)
+    email = google_user.get("email")
 
-    # Auto-create user if doesn't exist
+    if not email:
+        raise HTTPException(status_code=400, detail="Invalid Google user info")
+
     user = database.get_user_by_email(email)
     if not user:
         database.create_user(email, secrets.token_hex(8))
 
-    # Issue our own JWT
     token = create_access_token({"sub": email})
 
     return RedirectResponse(f"{settings.FRONTEND_URL}/login?token={token}")
+
 
 # -----------------------------------------------------------
 #                USER API KEY ENDPOINTS
@@ -232,6 +258,7 @@ async def get_usage(current_user: dict = Depends(get_current_user)):
         "totalEdits": current_user["usage"]["totalEdits"],
         "plan": current_user["plan"],
     }
+
 
 # -----------------------------------------------------------
 #                GLOBAL ERROR HANDLER

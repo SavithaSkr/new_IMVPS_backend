@@ -11,21 +11,19 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from jose import JWTError, jwt
-from passlib.context import CryptContext
-
 import bcrypt
 import hashlib 
 
 from .config import settings
 
 
+# ---------------------------
+# Password hashing utilities
+# ---------------------------
+
 def _normalize_password_for_bcrypt(password: str) -> bytes:
     """Return a byte string suitable for bcrypt.
-
-    bcrypt has a 72-byte input limit. To avoid issues with long
-    passwords, we pre-hash inputs longer than 72 bytes with SHA-256
-    (this mirrors the behavior of bcrypt-based schemes that salt a
-    digest). Using a fixed-length digest keeps verification simple.
+    bcrypt has a 72-byte input limit. If password is longer, pre-hash with SHA-256.
     """
     b = password.encode("utf-8")
     if len(b) > 72:
@@ -34,32 +32,41 @@ def _normalize_password_for_bcrypt(password: str) -> bytes:
 
 
 def hash_password(password: str) -> str:
-    """Hash a plain password using bcrypt and return UTF-8 string."""
     pw = _normalize_password_for_bcrypt(password)
     hashed = bcrypt.hashpw(pw, bcrypt.gensalt())
     return hashed.decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a plain password against its hashed version."""
     pw = _normalize_password_for_bcrypt(plain_password)
-    # hashed_password may be a str from DB; ensure bytes for checkpw
     return bcrypt.checkpw(pw, hashed_password.encode("utf-8"))
 
 
+# ---------------------------
+# JWT Token Helpers
+# ---------------------------
+
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Create a JWT token with an optional expiration delta."""
+    """Create a JWT token with expiration."""
     to_encode = data.copy()
     expire = datetime.utcnow() + (expires_delta or settings.access_token_expires)
     to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    encoded_jwt = jwt.encode(
+        to_encode,
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM
+    )
     return encoded_jwt
 
 
 def decode_access_token(token: str) -> Optional[dict]:
-    """Decode a JWT token and return the payload on success or None on failure."""
+    """Decode and validate JWT token."""
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM]
+        )
         return payload
     except JWTError:
         return None
